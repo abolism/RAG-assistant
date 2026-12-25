@@ -1,59 +1,31 @@
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM, AutoModelForCausalLM, pipeline
-# from openai import OpenAI
-# client = OpenAI()
-
 class Generator:
     def __init__(self, model="google/flan-t5-small", device="cpu", isopenai=False):
-        # self.llm = model
-        self.tokenizer = AutoTokenizer.from_pretrained(model)
-        self.isopenai = isopenai
-        if not self.isopenai:
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(model)
-        else:
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model,
-                device_map="auto",
-                load_in_8bit=True  # needs bitsandbytes
-            )
+        from transformers import AutoModelForCausalLM, AutoModelForSeq2SeqLM, AutoTokenizer
 
-            self.pipe = pipeline(
-                "text-generation",
-                model=self.model,
-                tokenizer=self.tokenizer,
-                device=0 if device == "cuda" else -1
-            )
+        self.tokenizer = AutoTokenizer.from_pretrained(model)
+        # Keep the original flag for callers that select a local causal model.
+        self.isopenai = isopenai
+        model_class = AutoModelForCausalLM if isopenai else AutoModelForSeq2SeqLM
+        self.model = model_class.from_pretrained(model)
         self.device = device
         self.model.to(device)
+        self.model.eval()
 
     def generate(self, query, docs, max_new_tokens=200):
-        context = "\n\n".join([doc for doc, _ in docs])
-        prompt = f"""
-        You are a knowledgeable assistant. 
-        Use only the following context to answer the question.
-        If the answer cannot be found, say "I don’t know".
-
-        Context:
-        {context}
-
-        Question:
-        {query}
-
-        Answer:
-        """
-        if not self.isopenai:
-            inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
-            outputs = self.model.generate(**inputs, max_new_tokens=max_new_tokens)
-            return self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-        
-        output = self.pipe(
-            prompt,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=0.7,
-            top_p=0.9,
-            pad_token_id=self.tokenizer.eos_token_id
+        """Accept plain passages or (passage, score) pairs from either retriever."""
+        passages = [doc if isinstance(doc, str) else doc[0] for doc in docs]
+        if not passages:
+            return "I don’t know"
+        context = "\n\n".join(passages)
+        # Retain instructions and question if the context needs truncation.
+        prompt = (
+            'Answer only from the context. If the answer is missing, say "I don’t know".\n'
+            f"Question: {query}\nContext:\n{context}"
         )
-        return output[0]["generated_text"]
-
-
-    
+        inputs = self.tokenizer(prompt, return_tensors="pt", truncation=True).to(self.device)
+        outputs = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        tokens = outputs[0]
+        if self.isopenai:
+            # Decoder-only models echo the prompt before the completion.
+            tokens = tokens[inputs["input_ids"].shape[-1]:]
+        return self.tokenizer.decode(tokens, skip_special_tokens=True)
